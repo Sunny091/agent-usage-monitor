@@ -49,6 +49,7 @@ struct ProviderUsage {
     var plan: String? = nil
     var error: String? = nil
     var httpCode: Int? = nil
+    var retryAfter: Date? = nil
     var note: String? = nil      // shown under the card when data is stale
 }
 
@@ -60,12 +61,30 @@ func runSecurity(_ service: String) -> String? {
     p.arguments = ["find-generic-password", "-s", service, "-w"]
     let out = Pipe()
     p.standardOutput = out
-    p.standardError = Pipe()
+    p.standardError = FileHandle.nullDevice
     do { try p.run() } catch { return nil }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     guard p.terminationStatus == 0 else { return nil }
-    let data = out.fileHandleForReading.readDataToEndOfFile()
     return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+struct RateLimitError: LocalizedError {
+    let retryAfter: Date?
+    var errorDescription: String? { "Rate limited by the usage API" }
+
+    init(header: String?, now: Date = Date()) {
+        let value = header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let seconds = Int(value), seconds >= 0 {
+            retryAfter = now.addingTimeInterval(TimeInterval(seconds))
+        } else {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            retryAfter = formatter.date(from: value)
+        }
+    }
 }
 
 func fetchJSON(_ req: URLRequest) async throws -> [String: Any] {
@@ -73,7 +92,9 @@ func fetchJSON(_ req: URLRequest) async throws -> [String: Any] {
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
     guard code == 200 else {
         if code == 401 || code == 403 { throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "Token expired – open the CLI once to refresh"]) }
-        if code == 429 { throw NSError(domain: "", code: 429, userInfo: [NSLocalizedDescriptionKey: "Rate limited by the usage API"]) }
+        if code == 429 {
+            throw RateLimitError(header: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"))
+        }
         throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
     }
     guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -125,25 +146,32 @@ func fetchClaude() async -> ProviderUsage {
           let data = raw.data(using: .utf8),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let oauth = obj["claudeAiOauth"] as? [String: Any],
-          let token = oauth["accessToken"] as? String else {
+          let token = oauth["accessToken"] as? String, !token.isEmpty else {
         u.error = "Not logged in to Claude Code"
         return u
     }
     u.plan = oauth["subscriptionType"] as? String
-    var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+    var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage?skip_spend=1")!)
     req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
     req.timeoutInterval = 20
     do {
         let j = try await fetchJSON(req)
-        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d"), ("seven_day_opus", "7d Opus"), ("seven_day_sonnet", "7d Sonnet")] {
+        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d"), ("seven_day_opus", "7d Opus"), ("seven_day_sonnet", "7d Sonnet"), ("seven_day_oauth_apps", "7d OAuth apps")] {
             if let w = j[key] as? [String: Any], let pct = w["utilization"] as? Double {
                 u.windows.append(UsageWindow(label: label, percent: pct, resetsAt: parseISO(w["resets_at"] as? String)))
             }
         }
-    } catch {
+        if u.windows.isEmpty {
+            u.error = "Claude returned no usage limits"
+        }
+    } catch let error as RateLimitError {
         u.error = error.localizedDescription
+        u.httpCode = 429
+        u.retryAfter = error.retryAfter
+    } catch {
         u.httpCode = (error as NSError).code
+        u.error = u.httpCode == 403 ? "Claude denied access to usage limits (HTTP 403)" : error.localizedDescription
     }
     return u
 }
@@ -179,7 +207,7 @@ func fetchCodex() async -> ProviderUsage {
         u.windows.sort { ($0.label.hasSuffix("h") ? 0 : 1) < ($1.label.hasSuffix("h") ? 0 : 1) }
     } catch {
         u.error = error.localizedDescription
-        u.httpCode = (error as NSError).code
+        u.httpCode = error is RateLimitError ? 429 : (error as NSError).code
     }
     return u
 }
@@ -281,7 +309,7 @@ final class UsageStore: ObservableObject {
         } else {
             claudeBackoff = 120
         }
-        claudeNextFetch = Date().addingTimeInterval(claudeBackoff)
+        claudeNextFetch = max(Date().addingTimeInterval(claudeBackoff), r.retryAfter ?? .distantPast)
         let retry = "retry \(f.string(from: claudeNextFetch))"
         if var last = claudeLastGood, let at = claudeLastGoodAt {
             // Keep showing the last good numbers instead of an error
