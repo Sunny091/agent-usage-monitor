@@ -8,6 +8,7 @@ struct UsageWindow {
     let label: String      // e.g. "5h", "7d"
     let percent: Double
     let resetsAt: Date?
+    var reportSource = "Claude Code"
     var reportedAt: Date?
 }
 
@@ -60,13 +61,57 @@ extension ProviderUsage {
 
 // MARK: - Helpers
 
+func runSecurity(_ service: String) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    p.arguments = ["find-generic-password", "-s", service, "-w"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return nil }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+struct RateLimitError: LocalizedError {
+    let retryAfter: Date?
+    var errorDescription: String? { "Rate limited by the usage API" }
+
+    init(header: String?, now: Date = Date()) {
+        let value = header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let seconds = Int(value), seconds >= 0 {
+            retryAfter = now.addingTimeInterval(TimeInterval(seconds))
+        } else {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            retryAfter = formatter.date(from: value)
+        }
+    }
+}
+
+let isoFrac: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+let isoPlain = ISO8601DateFormatter()
+
+func parseISO(_ s: String?) -> Date? {
+    guard let s else { return nil }
+    return isoFrac.date(from: s) ?? isoPlain.date(from: s)
+}
+
 func fetchJSON(_ req: URLRequest) async throws -> [String: Any] {
     let (data, resp) = try await URLSession.shared.data(for: req)
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
     guard code == 200 else {
         if code == 401 || code == 403 { throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "Token expired – open the CLI once to refresh"]) }
         if code == 429 {
-            throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "Rate limited by the usage API"])
+            throw RateLimitError(header: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"))
         }
         throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
     }
@@ -161,6 +206,54 @@ struct ClaudeSnapshot: Codable {
 
 }
 
+// Keep API readings separate so a late response cannot replace a local report.
+struct ClaudeUsageLookup: Codable {
+    struct Reading: Codable {
+        let label: String
+        let percent: Double
+        let reset: Date?
+    }
+    let received: Date
+    let readings: [Reading]
+    static let key = "claudeUsageLookup"
+    static let deadlineKey = "claudeNextFetch"
+    static let interval: TimeInterval = 1800
+
+    func supplement(_ local: ProviderUsage?, at date: Date) -> ProviderUsage {
+        var usage = local ?? ProviderUsage(name: "Claude")
+        guard date < received.addingTimeInterval(Self.interval) else { return usage }
+        for r in readings where !usage.windows.contains(where: { $0.label == r.label }) {
+            guard r.reset.map({ $0 > date }) ?? true else { continue }
+            usage.windows.append(UsageWindow(label: r.label, percent: r.percent, resetsAt: r.reset,
+                                             reportSource: "Claude usage API", reportedAt: received))
+        }
+        return usage
+    }
+
+    static func fetch() async throws -> Self {
+        guard let raw = runSecurity("Claude Code-credentials"),
+              let obj = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let oauth = obj["claudeAiOauth"] as? [String: Any],
+              let token = oauth["accessToken"] as? String, !token.isEmpty else {
+            throw NSError(domain: "Claude", code: 1, userInfo: [NSLocalizedDescriptionKey: "Claude Code login unavailable"])
+        }
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage?skip_spend=1")!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        req.timeoutInterval = 20
+        let json = try await fetchJSON(req)
+        var readings: [Reading] = []
+        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
+            guard let w = json[key] as? [String: Any], let pct = w["utilization"] as? NSNumber,
+                  CFGetTypeID(pct) != CFBooleanGetTypeID(), (0...100).contains(pct.doubleValue) else { continue }
+            let reset = parseISO(w["resets_at"] as? String)
+            if let value = w["resets_at"], !(value is NSNull), reset == nil { continue }
+            readings.append(Reading(label: label, percent: pct.doubleValue, reset: reset))
+        }
+        return Self(received: Date(), readings: readings)
+    }
+}
+
 func fetchCodex() async -> ProviderUsage {
     var u = ProviderUsage(name: "Codex")
     let path = NSString(string: "~/.codex/auth.json").expandingTildeInPath
@@ -229,7 +322,10 @@ final class UsageStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(limitsEnabled, forKey: "usageLimitsEnabled")
             claude = nil; codex = nil
-            if !limitsEnabled { ClaudeSnapshot.clear(defaults: .standard) }
+            if !limitsEnabled {
+                ClaudeSnapshot.clear(defaults: .standard)
+                UserDefaults.standard.removeObject(forKey: ClaudeUsageLookup.key)
+            }
             restartRefresh()
         }
     }
@@ -240,6 +336,7 @@ final class UsageStore: ObservableObject {
     private func restartRefresh() {
         // A settings change must not be dropped while an old request is in flight.
         // Cancelled tasks cannot restore hidden agents or data from the previous mode.
+        lookupTask?.cancel()
         refreshTask?.cancel()
         loading = false
         lastUpdated = nil
@@ -247,9 +344,41 @@ final class UsageStore: ObservableObject {
         refresh()
     }
 
+    private var lookupTask: Task<Void, Never>?
+    @Published private(set) var lookupStatus = ""
+
     func refreshClaudeReading() {
-        if limitsEnabled && showClaude {
-            claude = ClaudeSnapshot.load(defaults: .standard, at: Date())
+        guard limitsEnabled, showClaude else { return }
+        let now = Date(), defaults = UserDefaults.standard
+        let local = ClaudeSnapshot.load(defaults: defaults, at: now)
+        let cached = defaults.data(forKey: ClaudeUsageLookup.key).flatMap { try? JSONDecoder().decode(ClaudeUsageLookup.self, from: $0) }
+        claude = cached?.supplement(local, at: now) ?? local
+        onChange?()
+        guard (claude?.windows.count ?? 0) < ClaudeSnapshot.labels.count, lookupTask == nil else { return }
+        let next = defaults.object(forKey: ClaudeUsageLookup.deadlineKey) as? Date ?? .distantPast
+        guard now >= next else {
+            let reason = cached.map { now.timeIntervalSince($0.received) < ClaudeUsageLookup.interval } == true ? "No reading returned" : "Waiting"
+            lookupStatus = reason + " · next check " + next.formatted(date: .abbreviated, time: .shortened)
+            return
+        }
+        defaults.set(now.addingTimeInterval(ClaudeUsageLookup.interval), forKey: ClaudeUsageLookup.deadlineKey)
+        lookupStatus = "Checking Claude usage…"
+        lookupTask = Task {
+            defer { lookupTask = nil }
+            do {
+                try Task.checkCancellation()
+                let result = try await ClaudeUsageLookup.fetch()
+                guard !Task.isCancelled, limitsEnabled, showClaude else { return }
+                defaults.set(try JSONEncoder().encode(result), forKey: ClaudeUsageLookup.key)
+                claude = result.supplement(ClaudeSnapshot.load(defaults: defaults, at: Date()), at: Date())
+                lookupStatus = "No reading returned for this window"
+            } catch let limit as RateLimitError {
+                let retry = max(Date().addingTimeInterval(3600), limit.retryAfter ?? .distantPast)
+                defaults.set(retry, forKey: ClaudeUsageLookup.deadlineKey)
+                lookupStatus = "Rate limited · next check " + retry.formatted(date: .abbreviated, time: .shortened)
+            } catch {
+                lookupStatus = error.localizedDescription
+            }
             onChange?()
         }
     }
@@ -348,7 +477,7 @@ struct WindowRow: View {
                     .foregroundStyle(.primary)
             }
             if let reported = w.reportedAt {
-                Text("Reported by Claude Code · \(reported.formatted(date: .abbreviated, time: .shortened))")
+                Text("Reported by \(w.reportSource) · \(reported.formatted(date: .abbreviated, time: .shortened))")
                     .font(.system(size: 11))
             }
             ProgressCapsule(pct: w.percent)
@@ -415,7 +544,7 @@ struct ProviderCard: View {
                         HStack {
                             Text(longName(label)).font(.system(size: 12, weight: .medium))
                             Spacer()
-                            Text("Awaiting Claude Code").font(.system(size: 11))
+                            Text(store.lookupStatus.isEmpty ? "Awaiting Claude Code" : store.lookupStatus).font(.system(size: 11))
                         }
                     }
                 }
@@ -683,7 +812,7 @@ struct PopoverView: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.mini)
-                Text("Claude usage comes from Claude Code on this Mac. Codex usage uses your saved Codex login.")
+                Text("Missing Claude readings use your Claude Code login for a low-frequency Anthropic lookup. Codex uses its saved login.")
                     .font(.system(size: 11))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)

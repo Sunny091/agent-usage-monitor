@@ -45,7 +45,7 @@ This repository contains **no keys, accounts or personal data**. The app has two
 | Mode | What it reads | What it sends, and to whom |
 |---|---|---|
 | **Privacy mode** (default) | Nothing on your Mac | Anonymous `GET` requests to the public status pages `status.claude.com` and `status.openai.com` |
-| **Usage limits** (opt-in) | Claude Code’s local status-line readings and the Codex CLI login (`~/.codex/auth.json`) | The Codex access token is sent to `chatgpt.com/backend-api/wham/usage`. Claude readings stay on this Mac. |
+| **Usage limits** (opt-in) | Claude Code’s status-line readings, its saved login for missing limits, and the Codex CLI login (`~/.codex/auth.json`) | The Codex access token is sent to `chatgpt.com/backend-api/wham/usage`. Missing Claude limits use the Claude access token at `api.anthropic.com/api/oauth/usage`. |
 
 In usage-limits mode the app:
 
@@ -57,7 +57,7 @@ You can switch modes at any time with the **Show usage limits** toggle at the bo
 
 ## How it works
 
-- **Claude usage** updates automatically from the 5-hour and weekly readings supplied by local interactive Claude Code sessions. The app reads the latest snapshot every minute and when the panel opens. Both windows keep their own latest reading and reporting time. A window shows “Awaiting Claude Code” until a reading arrives or after its last reading expires. The monitor makes zero requests to the Claude usage API. Activity in the web or mobile app becomes visible when Claude Code next reports account usage. See the [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline).
+- **Claude usage** updates automatically from the 5-hour and weekly readings supplied by local interactive Claude Code sessions. The app reads the latest snapshot every minute and when the panel opens. Both windows keep their own latest reading and reporting time. A window shows “Awaiting Claude Code” until a reading arrives or after its last reading expires. If either window is missing, the monitor automatically checks the account usage endpoint at most once every 30 minutes. Local readings take precedence. After HTTP 429 the monitor waits at least one hour and honors longer Retry-After values. The cooldown survives restarts. See the [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline).
 - **Codex usage and service status** refresh every minute, on wake and when the panel opens.
 - **Launch at login:** a user LaunchAgent at `~/Library/LaunchAgents/io.github.agent-usage-monitor.plist`.
 - **The app** is installed to `~/Applications/AgentUsageMonitor.app`, ad-hoc signed, and runs without a Dock icon.

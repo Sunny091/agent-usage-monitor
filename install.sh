@@ -34,7 +34,7 @@ esac
 if [[ -z "$MODE" ]]; then
   echo
   bold "Show usage limits (5-hour / weekly %)?"
-  echo "  Claude usage comes from the local Claude Code status line."
+  echo "  Missing Claude status-line readings are checked with Anthropic using your Claude Code login."
   echo "  Codex uses its saved login to read usage from OpenAI."
   echo "  If you answer no, the app only shows the public service status pages."
   read "ans?Enable usage limits? [y/N] "
