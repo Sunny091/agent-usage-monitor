@@ -912,7 +912,7 @@ if CommandLine.arguments.dropFirst().first == "--claude-statusline" {
     if CommandLine.arguments.dropFirst(2).first == "--forward" {
         FileHandle.standardOutput.write(input)
     }
-    let defaults = UserDefaults(suiteName: "io.github.agent-usage-monitor")!
+    let defaults = UserDefaults.standard
     ClaudeSnapshot.capture(input, defaults: defaults, at: Date())
     defaults.synchronize()
     exit(0)
