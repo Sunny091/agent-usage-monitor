@@ -53,6 +53,23 @@ struct ProviderUsage {
     var note: String? = nil      // shown under the card when data is stale
 }
 
+extension ProviderUsage {
+    func currentClaudeReading(at date: Date) -> ProviderUsage {
+        var reading = self
+        reading.windows.removeAll { window in
+            window.resetsAt.map { $0 <= date } ?? false
+        }
+        if !windows.isEmpty && reading.windows.isEmpty && reading.error == nil {
+            reading.error = "Previous usage period ended. Check Claude usage for a new reading."
+        }
+        return reading
+    }
+
+    var claudeMenuRows: [UsageWindow?] {
+        ["5h", "7d"].map { label in windows.first { $0.label == label } }
+    }
+}
+
 // MARK: - Helpers
 
 func runSecurity(_ service: String) -> String? {
@@ -246,16 +263,25 @@ final class UsageStore: ObservableObject {
             UserDefaults.standard.set(limitsEnabled, forKey: "usageLimitsEnabled")
             claude = nil; codex = nil
             claudeLastGood = nil; claudeLastGoodAt = nil
-            claudeNextFetch = .distantPast; claudeBackoff = 0
+            claudeSettingsVersion += 1
             restartRefresh()
         }
     }
     var onChange: (() -> Void)?
 
-    // Claude's usage endpoint rate-limits aggressively: poll it at most every 3 min,
-    // and back off (5 → 10 → 20 → 30 min) after a 429, keeping the last good numbers.
-    private var claudeNextFetch = Date.distantPast
-    private var claudeBackoff: TimeInterval = 0
+    @Published private(set) var fetchingClaude = false
+    @Published private(set) var claudeNextFetch = UserDefaults.standard.object(forKey: "claudeNextFetch") as? Date ?? .distantPast {
+        didSet { UserDefaults.standard.set(claudeNextFetch, forKey: "claudeNextFetch") }
+    }
+    private var claudeSettingsVersion = 0
+    func expireClaudeWindows() {
+        guard let reading = claude else { return }
+        let current = reading.currentClaudeReading(at: Date())
+        guard current.windows.count != reading.windows.count else { return }
+        claude = current
+        onChange?()
+    }
+
     private var claudeLastGood: ProviderUsage?
     private var claudeLastGoodAt: Date?
     private var refreshTask: Task<Void, Never>?
@@ -271,20 +297,18 @@ final class UsageStore: ObservableObject {
     }
 
     func refresh() {
+        expireClaudeWindows()
         guard !loading, showClaude || showCodex else { return }
         loading = true
         let enabled = limitsEnabled
         let includeClaude = showClaude, includeCodex = showCodex
-        let fetchClaudeNow = includeClaude && enabled && Date() >= claudeNextFetch
         refreshTask = Task {
             guard !Task.isCancelled else { return }
-            async let c: ProviderUsage? = fetchClaudeNow ? fetchClaude() : nil
             async let x: ProviderUsage? = includeCodex && enabled ? fetchCodex() : nil
             async let cs: ServiceStatus? = includeClaude ? fetchStatus("https://status.claude.com", components: ["Claude Code", "Claude API", "claude.ai"]) : nil
             async let xs: ServiceStatus? = includeCodex ? fetchStatus("https://status.openai.com", components: ["Codex", "Responses", "Login"]) : nil
-            let (cr, xr, csr, xsr) = await (c, x, cs, xs)
+            let (xr, csr, xsr) = await (x, cs, xs)
             guard !Task.isCancelled else { return }
-            if let cr { self.applyClaude(cr) }
             if includeCodex && enabled { self.codex = xr }
             if let csr { self.claudeStatus = csr }
             if let xsr { self.codexStatus = xsr }
@@ -294,24 +318,35 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    func requestClaudeUsage() async {
+        guard limitsEnabled, showClaude, !fetchingClaude, Date() >= claudeNextFetch else { return }
+        fetchingClaude = true
+        defer { fetchingClaude = false }
+        let version = claudeSettingsVersion
+        claudeNextFetch = Date().addingTimeInterval(900)
+        let result = await fetchClaude()
+        if result.httpCode == 429 {
+            claudeNextFetch = max(Date().addingTimeInterval(3600), result.retryAfter ?? .distantPast)
+        }
+        guard version == claudeSettingsVersion, limitsEnabled, showClaude else { return }
+        applyClaude(result)
+        expireClaudeWindows()
+        onChange?()
+    }
+
     private func applyClaude(_ r: ProviderUsage) {
         let f = DateFormatter(); f.dateFormat = "HH:mm"
         if r.error == nil {
-            claudeLastGood = r
+            var latest = r
+            latest.note = "Fetched at \(f.string(from: Date()))"
+            claudeLastGood = latest
             claudeLastGoodAt = Date()
-            claudeBackoff = 0
-            claudeNextFetch = Date().addingTimeInterval(180)
-            claude = r
+            claude = latest
             return
         }
-        if r.httpCode == 429 {
-            claudeBackoff = claudeBackoff == 0 ? 300 : min(claudeBackoff * 2, 1800)
-        } else {
-            claudeBackoff = 120
-        }
-        claudeNextFetch = max(Date().addingTimeInterval(claudeBackoff), r.retryAfter ?? .distantPast)
-        let retry = "retry \(f.string(from: claudeNextFetch))"
-        if var last = claudeLastGood, let at = claudeLastGoodAt {
+        let retry = "available \(claudeNextFetch.formatted(date: .abbreviated, time: .shortened))"
+        if var last = claudeLastGood?.currentClaudeReading(at: Date()), !last.windows.isEmpty,
+           r.httpCode != 401, r.httpCode != 403, let at = claudeLastGoodAt {
             // Keep showing the last good numbers instead of an error
             let why = r.httpCode == 429 ? "API rate limited" : (r.error ?? "fetch failed")
             last.note = "Data from \(f.string(from: at)) · \(why), \(retry)"
@@ -388,24 +423,24 @@ struct WindowRow: View {
                 Spacer()
                 Text("\(Int(w.percent.rounded()))%")
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    .foregroundStyle(levelColor(w.percent))
+                    .foregroundStyle(.primary)
                     .monospacedDigit()
                 Text("used")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary)
             }
             ProgressCapsule(pct: w.percent)
             if let r = w.resetsAt {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.counterclockwise")
                     Text(relative(r).capitalized(firstOnly: true))
-                    Text("·").foregroundStyle(.tertiary)
+                    Text("·").foregroundStyle(.primary)
                     Text(absolute(r))
                     Spacer()
                     Text("\(max(0, 100 - Int(w.percent.rounded())))% left")
                 }
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11))
+                .foregroundStyle(.primary)
             }
         }
     }
@@ -436,10 +471,10 @@ struct ProviderCard: View {
                 Text(name).font(.system(size: 14, weight: .semibold))
                 if let plan = usage?.plan {
                     Text(plan.uppercased())
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Capsule().fill(tint.opacity(0.15)))
-                        .foregroundStyle(tint)
+                        .foregroundStyle(.primary)
                 }
                 Spacer()
             }
@@ -449,24 +484,37 @@ struct ProviderCard: View {
                     Text("Usage limits are off (privacy mode)")
                 }
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
             } else if let u = usage {
                 if let e = u.error {
                     Label(e, systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.primary)
                 } else if u.windows.isEmpty {
-                    Text("No limits reported").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("No limits reported").font(.system(size: 11)).foregroundStyle(.primary)
                 } else {
                     ForEach(u.windows, id: \.label) { WindowRow(w: $0) }
                     if let note = u.note {
                         Label(note, systemImage: "clock.arrow.circlepath")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.primary)
                     }
                 }
-            } else {
-                HStack { ProgressView().controlSize(.small); Text("Loading…").font(.system(size: 11)).foregroundStyle(.secondary) }
+            } else if name != "Claude" {
+                HStack { ProgressView().controlSize(.small); Text("Loading…").font(.system(size: 11)).foregroundStyle(.primary) }
+            }
+            if name == "Claude", store.limitsEnabled {
+                TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                    let cooling = timeline.date < store.claudeNextFetch
+                    Button {
+                        Task { await store.requestClaudeUsage() }
+                    } label: {
+                        Text(store.fetchingClaude ? "Fetching Claude usage…" : cooling
+                             ? "Next manual check · \(store.claudeNextFetch.formatted(date: .abbreviated, time: .shortened))"
+                             : "Check Claude usage")
+                    }
+                    .disabled(cooling || store.fetchingClaude)
+                }
             }
             Divider().opacity(0.6)
             StatusSection(status: status)
@@ -485,10 +533,22 @@ struct ProviderCard: View {
 
 func statusColor(_ s: String) -> Color {
     switch s {
-    case "none", "operational": return Color(red: 0.13, green: 0.77, blue: 0.37)
-    case "minor", "degraded_performance", "maintenance", "under_maintenance": return Color(red: 0.96, green: 0.62, blue: 0.04)
-    case "unknown": return .gray
-    default: return Color(red: 0.94, green: 0.27, blue: 0.27)   // major / critical / outage
+    case "none", "operational": return Color(nsColor: .systemGreen)
+    case "minor", "degraded_performance": return Color(nsColor: .systemOrange)
+    case "maintenance", "under_maintenance": return Color(nsColor: .systemBlue)
+    case "major", "critical", "partial_outage", "major_outage": return Color(nsColor: .systemRed)
+    default: return Color(nsColor: .systemGray)
+    }
+}
+
+struct StatusDot: View {
+    let status: String
+    var body: some View {
+        Circle()
+            .fill(statusColor(status))
+            .overlay(Circle().strokeBorder(Color.primary.opacity(0.65), lineWidth: 1))
+            .frame(width: 12, height: 12)
+            .accessibilityHidden(true)
     }
 }
 
@@ -509,10 +569,7 @@ struct StatusSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor(status?.indicator ?? "unknown"))
-                    .frame(width: 7, height: 7)
-                    .shadow(color: statusColor(status?.indicator ?? "unknown").opacity(0.6), radius: 3)
+                StatusDot(status: status?.indicator ?? "unknown")
                 Text(status?.description ?? "Status unavailable")
                     .font(.system(size: 11.5, weight: .medium))
                 Spacer()
@@ -522,8 +579,8 @@ struct StatusSection: View {
                             Text("Status page")
                             Image(systemName: "arrow.up.right")
                         }
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -531,8 +588,8 @@ struct StatusSection: View {
             if let st = status {
                 ForEach(st.incidents, id: \.self) { inc in
                     Label(inc, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(statusColor(st.indicator))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
                         .lineLimit(2)
                 }
                 FlowChips(items: st.components)
@@ -548,17 +605,16 @@ struct FlowChips: View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], alignment: .leading, spacing: 5) {
             ForEach(items, id: \.name) { c in
                 HStack(spacing: 5) {
-                    Circle().fill(statusColor(c.status)).frame(width: 5, height: 5)
-                    Text(c.name.replacingOccurrences(of: #" \(.*\)"#, with: "", options: .regularExpression))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
-                    if c.status != "operational" {
-                        Text(prettyStatus(c.status)).foregroundStyle(statusColor(c.status))
+                    StatusDot(status: c.status)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(c.name.replacingOccurrences(of: #" \(.*\)"#, with: "", options: .regularExpression))
+                            .fontWeight(.semibold)
+                        Text(prettyStatus(c.status))
                     }
+                    Spacer(minLength: 0)
                 }
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11))
+                .foregroundStyle(.primary)
                 .help("\(c.name): \(prettyStatus(c.status))")
             }
         }
@@ -584,8 +640,8 @@ struct AgentSettingsRow: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
                     Text(isVisible ? "Shown in menu bar" : "Hidden from menu bar")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
                 }
             }
         }
@@ -614,13 +670,13 @@ struct AgentSettingsView: View {
                         .font(.system(size: 14, weight: .semibold))
                     Text("Keep your menu bar focused.")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary)
                 }
                 Spacer()
                 Button(action: dismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary)
                         .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.06), in: Circle())
                 }
@@ -635,26 +691,29 @@ struct AgentSettingsView: View {
             }
 
             Label("Saved automatically on this Mac", systemImage: "checkmark.circle")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11))
+                .foregroundStyle(.primary)
         }
         .padding(16)
         .frame(width: 280)
     }
 }
 
+// Avoid the State macro overload in newer SDKs when building with Command Line Tools.
+private typealias ViewState<Value> = SwiftUI.State<Value>
+
 struct PopoverView: View {
     @ObservedObject var store: UsageStore
-    @State private var showingAgentSettings = false
+    @ViewState private var showingAgentSettings = false
 
     var body: some View {
         VStack(spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Usage Limits").font(.system(size: 15, weight: .bold))
-                    Text(store.visibleAgentNames.isEmpty ? "Choose an agent in settings" : (store.lastUpdated.map { "Updated \($0.formatted(date: .omitted, time: .shortened)) · auto every 60s" } ?? "Fetching…"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                    Text(store.visibleAgentNames.isEmpty ? "Choose an agent in settings" : (store.lastUpdated.map { "Status checked \($0.formatted(date: .omitted, time: .shortened))" } ?? "Fetching…"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
                 }
                 Spacer()
                 Button { store.refresh() } label: {
@@ -693,7 +752,7 @@ struct PopoverView: View {
             if store.visibleAgentNames.isEmpty {
                 Text("No agents selected. Use the settings menu to show an agent’s usage and status.")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -704,8 +763,8 @@ struct PopoverView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 Text("Reads saved logins only for selected agents and sends them only to their official usage endpoints. Credentials are never stored or shared elsewhere.")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 2)
@@ -720,7 +779,7 @@ struct PopoverView: View {
                 Button("Quit") { NSApp.terminate(nil) }
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
             }
             .padding(.horizontal, 2)
         }
@@ -731,7 +790,7 @@ struct PopoverView: View {
     func legendDot(_ c: Color, _ t: String) -> some View {
         HStack(spacing: 4) {
             Circle().fill(c).frame(width: 6, height: 6)
-            Text(t).font(.system(size: 10)).foregroundStyle(.secondary)
+            Text(t).font(.system(size: 11)).foregroundStyle(.primary)
         }
     }
 }
@@ -756,9 +815,13 @@ func menuBarImage(claude: ProviderUsage?, codex: ProviderUsage?, claudeStatus: S
     let height: CGFloat = 22
 
     func nameWidth(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: [.font: nameFont]).width }
+    let dotSize: CGFloat = 10
+    func showsDot(_ name: String) -> Bool {
+        !limits || (alerts[name] != "none" && alerts[name] != "unknown")
+    }
     var width: CGFloat = 0
     for (i, g) in groups.enumerated() {
-        width += nameWidth(g.0) + gap + (limits ? barW + 3 + pctW : 7)
+        width += nameWidth(g.0) + (showsDot(g.0) ? gap + dotSize : 0) + (limits ? gap + barW + 3 + pctW : 0)
         if i < groups.count - 1 { width += groupGap }
     }
 
@@ -769,24 +832,26 @@ func menuBarImage(claude: ProviderUsage?, codex: ProviderUsage?, claudeStatus: S
             let nameSize = (name as NSString).size(withAttributes: [.font: nameFont])
             (name as NSString).draw(at: NSPoint(x: x, y: (height - nameSize.height) / 2),
                                     withAttributes: [.font: nameFont, .foregroundColor: fg])
+            x += nameSize.width
+            if showsDot(name) {
+                x += gap
+                let bounds = NSRect(x: x, y: (height - dotSize) / 2, width: dotSize, height: dotSize)
+                let dot = NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5))
+                NSColor(statusColor(alerts[name] ?? "unknown")).setFill()
+                dot.fill()
+                fg.withAlphaComponent(0.65).setStroke()
+                dot.lineWidth = 1
+                dot.stroke()
+                x += dotSize
+            }
             if !limits {
-                // Privacy mode: just a status dot after the name
-                let ind = alerts[name] ?? "none"
-                NSColor(statusColor(ind)).setFill()
-                NSBezierPath(ovalIn: NSRect(x: x + nameSize.width + gap, y: height / 2 - 3.5, width: 7, height: 7)).fill()
-                x += nameSize.width + gap + 7
                 if i < groups.count - 1 { x += groupGap }
                 continue
             }
-            if let ind = alerts[name], ind != "none", ind != "unknown" {
-                // Small status dot at the top-right of the name when the service has issues
-                NSColor(statusColor(ind)).setFill()
-                NSBezierPath(ovalIn: NSRect(x: x + nameSize.width - 1, y: height - 7, width: 5, height: 5)).fill()
-            }
-            x += nameSize.width + gap
+            x += gap
 
             let wins = Array((u?.windows ?? []).filter { !$0.label.contains(" ") }.prefix(2))
-            let rows: [UsageWindow?] = wins.isEmpty ? [nil] : wins.map { $0 }
+            let rows: [UsageWindow?] = name == "Claude" ? (u?.claudeMenuRows ?? [nil, nil]) : (wins.isEmpty ? [nil] : wins.map { $0 })
             let rowH: CGFloat = 10
             let totalH = rowH * CGFloat(rows.count)
             for (r, w) in rows.enumerated() {
@@ -801,7 +866,7 @@ func menuBarImage(claude: ProviderUsage?, codex: ProviderUsage?, claudeStatus: S
                     NSBezierPath(roundedRect: NSRect(x: x, y: cy - barH / 2, width: fillW, height: barH),
                                  xRadius: barH / 2, yRadius: barH / 2).fill()
                     label = "\(Int(w.percent.rounded()))%"
-                } else if u?.error != nil {
+                } else if u?.error != nil && (u?.windows.isEmpty ?? true) {
                     label = "!"
                 }
                 let s = label as NSString
@@ -923,6 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openPanel() {
+        store.expireClaudeWindows()
         if store.lastUpdated.map({ Date().timeIntervalSince($0) > 10 }) ?? true { store.refresh() }
         statusItem.button?.highlight(true)
         positionPanel()

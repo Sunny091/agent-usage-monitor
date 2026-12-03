@@ -57,7 +57,7 @@ You can switch modes at any time with the **Show usage limits** toggle at the bo
 
 ## How it works
 
-- **Usage limits:** Claude is polled at most every 3 minutes, because its usage endpoint rate-limits aggressively. After a `429`, it waits 5–30 minutes or longer if Anthropic supplies a later `Retry-After` time. When a request fails or returns no usage windows, the panel keeps the last good numbers and shows when they were fetched. Codex and the status pages refresh every 60 seconds, after waking from sleep, and when you open the panel.
+- **Usage limits:** Select **Check Claude usage** in the Claude card for an on-demand reading. Manual checks are spaced at least 15 minutes apart. A Claude 429 pauses checks for at least one hour, or longer when requested by the server. The cooldown survives restarts and settings changes. Codex and the status pages refresh every 60 seconds, after waking from sleep, and when you open the panel.
 - **Launch at login:** a user LaunchAgent at `~/Library/LaunchAgents/io.github.agent-usage-monitor.plist`.
 - **The app** is installed to `~/Applications/AgentUsageMonitor.app`, ad-hoc signed, and runs without a Dock icon.
 
@@ -67,7 +67,7 @@ You can switch modes at any time with the **Show usage limits** toggle at the bo
 |---|---|
 | `Not logged in to Claude Code` / `Codex` | Install the CLI and log in (`claude`, `codex login`). |
 | `Token expired – open the CLI once to refresh` | Run `claude` or `codex` once. The CLI refreshes its own token. |
-| `Usage API is rate limiting` | Wait. The app retries automatically. |
+| `Usage API is rate limiting` | For Claude, use **Check Claude usage** after the displayed time. |
 | Nothing in the menu bar | The menu bar may be full. Hide other icons, or hold ⌘ and drag icons to make room. |
 
 The usage endpoints are undocumented and may change without notice.
