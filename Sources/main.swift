@@ -8,6 +8,7 @@ struct UsageWindow {
     let label: String      // e.g. "5h", "7d"
     let percent: Double
     let resetsAt: Date?
+    var reportedAt: Date?
 }
 
 struct ServiceStatus {
@@ -121,12 +122,13 @@ struct ClaudeSnapshot: Codable {
     let received: Date
     static let key = "claudeStatusLineSnapshot"
 
-    func reading(at date: Date) -> ProviderUsage? {
-        let windows = [limits.five_hour?.usage(label: "5h", at: date),
-                       limits.seven_day?.usage(label: "7d", at: date)].compactMap { $0 }
-        guard !windows.isEmpty else { return nil }
-        return ProviderUsage(name: "Claude", windows: windows,
-                             note: "Reported by Claude Code · \(received.formatted(date: .abbreviated, time: .shortened))")
+    static let labels = ["5h", "7d"]
+
+    func window(_ label: String, at date: Date) -> UsageWindow? {
+        let raw = label == "5h" ? limits.five_hour : limits.seven_day
+        var window = raw?.usage(label: label, at: date)
+        window?.reportedAt = received
+        return window
     }
 
     static func capture(_ input: Data, defaults: UserDefaults, at date: Date) {
@@ -136,15 +138,27 @@ struct ClaudeSnapshot: Codable {
               let payload = try? JSONDecoder().decode(Payload.self, from: input),
               let limits = payload.rate_limits else { return }
         let snapshot = ClaudeSnapshot(limits: limits, received: date)
-        guard snapshot.reading(at: date) != nil, let data = try? JSONEncoder().encode(snapshot) else { return }
-        defaults.set(data, forKey: key)
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        for label in labels where snapshot.window(label, at: date) != nil {
+            defaults.set(data, forKey: key + label)
+        }
     }
 
     static func load(defaults: UserDefaults, at date: Date) -> ProviderUsage? {
-        guard let data = defaults.data(forKey: key),
-              let snapshot = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
-        return snapshot.reading(at: date)
+        let windows = labels.compactMap { label -> UsageWindow? in
+            // Fall back to the combined snapshot saved by earlier installations.
+            let data = defaults.data(forKey: key + label) ?? defaults.data(forKey: key)
+            guard let data, let snapshot = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+            return snapshot.window(label, at: date)
+        }
+        return windows.isEmpty ? nil : ProviderUsage(name: "Claude", windows: windows)
     }
+
+    static func clear(defaults: UserDefaults) {
+        defaults.removeObject(forKey: key)
+        for label in labels { defaults.removeObject(forKey: key + label) }
+    }
+
 }
 
 func fetchCodex() async -> ProviderUsage {
@@ -215,7 +229,7 @@ final class UsageStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(limitsEnabled, forKey: "usageLimitsEnabled")
             claude = nil; codex = nil
-            if !limitsEnabled { UserDefaults.standard.removeObject(forKey: ClaudeSnapshot.key) }
+            if !limitsEnabled { ClaudeSnapshot.clear(defaults: .standard) }
             restartRefresh()
         }
     }
@@ -333,6 +347,10 @@ struct WindowRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.primary)
             }
+            if let reported = w.reportedAt {
+                Text("Reported by Claude Code · \(reported.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.system(size: 11))
+            }
             ProgressCapsule(pct: w.percent)
             if let r = w.resetsAt {
                 HStack(spacing: 4) {
@@ -389,6 +407,18 @@ struct ProviderCard: View {
                 }
                 .font(.system(size: 11))
                 .foregroundStyle(.primary)
+            } else if name == "Claude" {
+                ForEach(ClaudeSnapshot.labels, id: \.self) { label in
+                    if let window = usage?.windows.first(where: { $0.label == label }) {
+                        WindowRow(w: window)
+                    } else {
+                        HStack {
+                            Text(longName(label)).font(.system(size: 12, weight: .medium))
+                            Spacer()
+                            Text("Awaiting Claude Code").font(.system(size: 11))
+                        }
+                    }
+                }
             } else if let u = usage {
                 if let e = u.error {
                     Label(e, systemImage: "exclamationmark.triangle.fill")
@@ -404,8 +434,6 @@ struct ProviderCard: View {
                             .foregroundStyle(.primary)
                     }
                 }
-            } else if name == "Claude" {
-                Text("Waiting for a usage reading from Claude Code…").font(.system(size: 11))
             } else {
                 HStack { ProgressView().controlSize(.small); Text("Loading…").font(.system(size: 11)).foregroundStyle(.primary) }
             }

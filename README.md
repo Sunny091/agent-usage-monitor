@@ -57,7 +57,7 @@ You can switch modes at any time with the **Show usage limits** toggle at the bo
 
 ## How it works
 
-- **Claude usage** updates automatically from the 5-hour and weekly readings supplied by local interactive Claude Code sessions. The app reads the latest snapshot every minute and when the panel opens. Expired windows disappear until Claude Code reports a new reading. The monitor makes zero requests to the Claude usage API. Activity in the web or mobile app becomes visible when Claude Code next reports account usage. See the [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline).
+- **Claude usage** updates automatically from the 5-hour and weekly readings supplied by local interactive Claude Code sessions. The app reads the latest snapshot every minute and when the panel opens. Both windows keep their own latest reading and reporting time. A window shows “Awaiting Claude Code” until a reading arrives or after its last reading expires. The monitor makes zero requests to the Claude usage API. Activity in the web or mobile app becomes visible when Claude Code next reports account usage. See the [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline).
 - **Codex usage and service status** refresh every minute, on wake and when the panel opens.
 - **Launch at login:** a user LaunchAgent at `~/Library/LaunchAgents/io.github.agent-usage-monitor.plist`.
 - **The app** is installed to `~/Applications/AgentUsageMonitor.app`, ad-hoc signed, and runs without a Dock icon.
@@ -66,7 +66,7 @@ You can switch modes at any time with the **Show usage limits** toggle at the bo
 
 | Message | Fix |
 |---|---|
-| Waiting for a usage reading from Claude Code | A supported Claude Code session supplies limits after a model response. A project-specific status line may override the user-level reader. |
+| Awaiting Claude Code | A supported Claude Code session supplies limits after a model response. A project-specific status line may override the user-level reader. |
 | `Not logged in to Codex` | Run `codex login`. |
 | `Token expired – open the CLI once to refresh` | Run `codex` once to refresh its login. |
 | Nothing in the menu bar | The menu bar may be full. Hide other icons, or hold ⌘ and drag icons to make room. |
