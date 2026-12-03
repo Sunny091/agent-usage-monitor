@@ -3,7 +3,7 @@
 # Builds the app from source, installs it to ~/Applications and starts it at every login.
 #
 #   ./install.sh                # asks whether to enable usage limits
-#   ./install.sh --with-limits  # enable usage limits (reads local Claude Code / Codex login)
+#   ./install.sh --with-limits  # enable usage limits (uses local Claude readings and Codex login)
 #   ./install.sh --privacy      # status-only mode, never reads any credentials
 set -e
 cd "$(dirname "$0")"
@@ -34,9 +34,8 @@ esac
 if [[ -z "$MODE" ]]; then
   echo
   bold "Show usage limits (5-hour / weekly %)?"
-  echo "  To show them, the app reads the login that Claude Code / Codex already saved on"
-  echo "  this Mac and sends it ONLY to Anthropic / OpenAI's official usage endpoints."
-  echo "  Nothing is stored, logged or sent anywhere else. You can change this later in the app."
+  echo "  Claude usage comes from the local Claude Code status line."
+  echo "  Codex uses its saved login to read usage from OpenAI."
   echo "  If you answer no, the app only shows the public service status pages."
   read "ans?Enable usage limits? [y/N] "
   [[ "$ans" == [yY]* ]] && MODE=yes || MODE=no
@@ -79,6 +78,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+
+/usr/bin/python3 Sources/configure_statusline.py install
 
 # --- Launch at login ------------------------------------------------------------
 mkdir -p "$HOME/Library/LaunchAgents"

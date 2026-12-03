@@ -11,7 +11,7 @@ Claude ▬▬░░ 2%    Codex ▬░░░ 7%
 - **Click** to open a panel with progress bars, percent used and left, reset countdowns, plan badges, and live status from status.claude.com and status.openai.com.
 - **Choose your agents:** open the panel’s gear menu to show Claude, Codex, or both. Your selection is saved on this Mac.
 - **Starts automatically** at login.
-- **No dependencies:** a single Swift file, compiled on your machine.
+- **Local build:** the menu bar app is compiled on your Mac.
 
 ## Install
 
@@ -45,19 +45,20 @@ This repository contains **no keys, accounts or personal data**. The app has two
 | Mode | What it reads | What it sends, and to whom |
 |---|---|---|
 | **Privacy mode** (default) | Nothing on your Mac | Anonymous `GET` requests to the public status pages `status.claude.com` and `status.openai.com` |
-| **Usage limits** (opt-in) | The login that **Claude Code** already saved (macOS Keychain item `Claude Code-credentials`) and that **Codex CLI** already saved (`~/.codex/auth.json`) | The access token, sent only to the official usage endpoints `api.anthropic.com/api/oauth/usage` and `chatgpt.com/backend-api/wham/usage` |
+| **Usage limits** (opt-in) | Claude Code’s local status-line readings and the Codex CLI login (`~/.codex/auth.json`) | The Codex access token is sent to `chatgpt.com/backend-api/wham/usage`. Claude readings stay on this Mac. |
 
 In usage-limits mode the app:
 
 - never writes, stores, logs, or refreshes credentials, so it can't break your CLI logins;
 - never sends anything to third-party servers, and has no analytics or telemetry;
-- reads your password nowhere. The Keychain is accessed through Apple's `/usr/bin/security` tool.
+- stores only the Claude usage percentages, reset times and reporting time from the status line in app preferences.
 
-You can switch modes at any time with the **Show usage limits** toggle at the bottom of the panel. All of the code is in [`Sources/main.swift`](Sources/main.swift), so you can audit it.
+You can switch modes at any time with the **Show usage limits** toggle at the bottom of the panel. The installer attaches the local reader to your Claude Code status line and preserves existing command output. Uninstalling removes the reader.
 
 ## How it works
 
-- **Usage limits:** Select **Check Claude usage** in the Claude card for an on-demand reading. Manual checks are spaced at least 15 minutes apart. A Claude 429 pauses checks for at least one hour, or longer when requested by the server. The cooldown survives restarts and settings changes. Codex and the status pages refresh every 60 seconds, after waking from sleep, and when you open the panel.
+- **Claude usage** updates automatically from the 5-hour and weekly readings supplied by local interactive Claude Code sessions. The app reads the latest snapshot every minute and when the panel opens. Expired windows disappear until Claude Code reports a new reading. The monitor makes zero requests to the Claude usage API. Activity in the web or mobile app becomes visible when Claude Code next reports account usage. See the [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline).
+- **Codex usage and service status** refresh every minute, on wake and when the panel opens.
 - **Launch at login:** a user LaunchAgent at `~/Library/LaunchAgents/io.github.agent-usage-monitor.plist`.
 - **The app** is installed to `~/Applications/AgentUsageMonitor.app`, ad-hoc signed, and runs without a Dock icon.
 
@@ -65,9 +66,9 @@ You can switch modes at any time with the **Show usage limits** toggle at the bo
 
 | Message | Fix |
 |---|---|
-| `Not logged in to Claude Code` / `Codex` | Install the CLI and log in (`claude`, `codex login`). |
-| `Token expired – open the CLI once to refresh` | Run `claude` or `codex` once. The CLI refreshes its own token. |
-| `Usage API is rate limiting` | For Claude, use **Check Claude usage** after the displayed time. |
+| Waiting for a usage reading from Claude Code | A supported Claude Code session supplies limits after a model response. A project-specific status line may override the user-level reader. |
+| `Not logged in to Codex` | Run `codex login`. |
+| `Token expired – open the CLI once to refresh` | Run `codex` once to refresh its login. |
 | Nothing in the menu bar | The menu bar may be full. Hide other icons, or hold ⌘ and drag icons to make room. |
 
 The usage endpoints are undocumented and may change without notice.

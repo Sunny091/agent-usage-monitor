@@ -48,23 +48,10 @@ struct ProviderUsage {
     var windows: [UsageWindow] = []
     var plan: String? = nil
     var error: String? = nil
-    var httpCode: Int? = nil
-    var retryAfter: Date? = nil
     var note: String? = nil      // shown under the card when data is stale
 }
 
 extension ProviderUsage {
-    func currentClaudeReading(at date: Date) -> ProviderUsage {
-        var reading = self
-        reading.windows.removeAll { window in
-            window.resetsAt.map { $0 <= date } ?? false
-        }
-        if !windows.isEmpty && reading.windows.isEmpty && reading.error == nil {
-            reading.error = "Previous usage period ended. Check Claude usage for a new reading."
-        }
-        return reading
-    }
-
     var claudeMenuRows: [UsageWindow?] {
         ["5h", "7d"].map { label in windows.first { $0.label == label } }
     }
@@ -72,45 +59,13 @@ extension ProviderUsage {
 
 // MARK: - Helpers
 
-func runSecurity(_ service: String) -> String? {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-    p.arguments = ["find-generic-password", "-s", service, "-w"]
-    let out = Pipe()
-    p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
-    do { try p.run() } catch { return nil }
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    guard p.terminationStatus == 0 else { return nil }
-    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-}
-
-struct RateLimitError: LocalizedError {
-    let retryAfter: Date?
-    var errorDescription: String? { "Rate limited by the usage API" }
-
-    init(header: String?, now: Date = Date()) {
-        let value = header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let seconds = Int(value), seconds >= 0 {
-            retryAfter = now.addingTimeInterval(TimeInterval(seconds))
-        } else {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-            retryAfter = formatter.date(from: value)
-        }
-    }
-}
-
 func fetchJSON(_ req: URLRequest) async throws -> [String: Any] {
     let (data, resp) = try await URLSession.shared.data(for: req)
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
     guard code == 200 else {
         if code == 401 || code == 403 { throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "Token expired – open the CLI once to refresh"]) }
         if code == 429 {
-            throw RateLimitError(header: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"))
+            throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "Rate limited by the usage API"])
         }
         throw NSError(domain: "", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
     }
@@ -124,18 +79,6 @@ func windowLabel(seconds: Double) -> String {
     let h = seconds / 3600
     if h < 24 { return "\(Int(h.rounded()))h" }
     return "\(Int((h / 24).rounded()))d"
-}
-
-let isoFrac: ISO8601DateFormatter = {
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return f
-}()
-let isoPlain = ISO8601DateFormatter()
-
-func parseISO(_ s: String?) -> Date? {
-    guard let s else { return nil }
-    return isoFrac.date(from: s) ?? isoPlain.date(from: s)
 }
 
 func relative(_ d: Date?) -> String {
@@ -157,40 +100,51 @@ func absolute(_ d: Date?) -> String {
 
 // MARK: - Fetchers
 
-func fetchClaude() async -> ProviderUsage {
-    var u = ProviderUsage(name: "Claude")
-    guard let raw = runSecurity("Claude Code-credentials"),
-          let data = raw.data(using: .utf8),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let oauth = obj["claudeAiOauth"] as? [String: Any],
-          let token = oauth["accessToken"] as? String, !token.isEmpty else {
-        u.error = "Not logged in to Claude Code"
-        return u
-    }
-    u.plan = oauth["subscriptionType"] as? String
-    var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage?skip_spend=1")!)
-    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-    req.timeoutInterval = 20
-    do {
-        let j = try await fetchJSON(req)
-        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d"), ("seven_day_opus", "7d Opus"), ("seven_day_sonnet", "7d Sonnet"), ("seven_day_oauth_apps", "7d OAuth apps")] {
-            if let w = j[key] as? [String: Any], let pct = w["utilization"] as? Double {
-                u.windows.append(UsageWindow(label: label, percent: pct, resetsAt: parseISO(w["resets_at"] as? String)))
-            }
+// Claude Code supplies these fields to its status line after model responses.
+struct ClaudeSnapshot: Codable {
+    struct Window: Codable {
+        let used_percentage: Double
+        let resets_at: TimeInterval
+
+        func usage(label: String, at date: Date) -> UsageWindow? {
+            guard (0...100).contains(used_percentage), resets_at > date.timeIntervalSince1970 else { return nil }
+            return UsageWindow(label: label, percent: used_percentage, resetsAt: Date(timeIntervalSince1970: resets_at))
         }
-        if u.windows.isEmpty {
-            u.error = "Claude returned no usage limits"
-        }
-    } catch let error as RateLimitError {
-        u.error = error.localizedDescription
-        u.httpCode = 429
-        u.retryAfter = error.retryAfter
-    } catch {
-        u.httpCode = (error as NSError).code
-        u.error = u.httpCode == 403 ? "Claude denied access to usage limits (HTTP 403)" : error.localizedDescription
     }
-    return u
+
+    struct Limits: Codable {
+        let five_hour: Window?
+        let seven_day: Window?
+    }
+
+    let limits: Limits
+    let received: Date
+    static let key = "claudeStatusLineSnapshot"
+
+    func reading(at date: Date) -> ProviderUsage? {
+        let windows = [limits.five_hour?.usage(label: "5h", at: date),
+                       limits.seven_day?.usage(label: "7d", at: date)].compactMap { $0 }
+        guard !windows.isEmpty else { return nil }
+        return ProviderUsage(name: "Claude", windows: windows,
+                             note: "Reported by Claude Code · \(received.formatted(date: .abbreviated, time: .shortened))")
+    }
+
+    static func capture(_ input: Data, defaults: UserDefaults, at date: Date) {
+        struct Payload: Decodable { let rate_limits: Limits? }
+        guard defaults.bool(forKey: "usageLimitsEnabled"),
+              defaults.object(forKey: "showClaude") as? Bool != false,
+              let payload = try? JSONDecoder().decode(Payload.self, from: input),
+              let limits = payload.rate_limits else { return }
+        let snapshot = ClaudeSnapshot(limits: limits, received: date)
+        guard snapshot.reading(at: date) != nil, let data = try? JSONEncoder().encode(snapshot) else { return }
+        defaults.set(data, forKey: key)
+    }
+
+    static func load(defaults: UserDefaults, at date: Date) -> ProviderUsage? {
+        guard let data = defaults.data(forKey: key),
+              let snapshot = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        return snapshot.reading(at: date)
+    }
 }
 
 func fetchCodex() async -> ProviderUsage {
@@ -224,7 +178,6 @@ func fetchCodex() async -> ProviderUsage {
         u.windows.sort { ($0.label.hasSuffix("h") ? 0 : 1) < ($1.label.hasSuffix("h") ? 0 : 1) }
     } catch {
         u.error = error.localizedDescription
-        u.httpCode = error is RateLimitError ? 429 : (error as NSError).code
     }
     return u
 }
@@ -262,28 +215,12 @@ final class UsageStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(limitsEnabled, forKey: "usageLimitsEnabled")
             claude = nil; codex = nil
-            claudeLastGood = nil; claudeLastGoodAt = nil
-            claudeSettingsVersion += 1
+            if !limitsEnabled { UserDefaults.standard.removeObject(forKey: ClaudeSnapshot.key) }
             restartRefresh()
         }
     }
     var onChange: (() -> Void)?
 
-    @Published private(set) var fetchingClaude = false
-    @Published private(set) var claudeNextFetch = UserDefaults.standard.object(forKey: "claudeNextFetch") as? Date ?? .distantPast {
-        didSet { UserDefaults.standard.set(claudeNextFetch, forKey: "claudeNextFetch") }
-    }
-    private var claudeSettingsVersion = 0
-    func expireClaudeWindows() {
-        guard let reading = claude else { return }
-        let current = reading.currentClaudeReading(at: Date())
-        guard current.windows.count != reading.windows.count else { return }
-        claude = current
-        onChange?()
-    }
-
-    private var claudeLastGood: ProviderUsage?
-    private var claudeLastGoodAt: Date?
     private var refreshTask: Task<Void, Never>?
 
     private func restartRefresh() {
@@ -296,8 +233,15 @@ final class UsageStore: ObservableObject {
         refresh()
     }
 
+    func refreshClaudeReading() {
+        if limitsEnabled && showClaude {
+            claude = ClaudeSnapshot.load(defaults: .standard, at: Date())
+            onChange?()
+        }
+    }
+
     func refresh() {
-        expireClaudeWindows()
+        refreshClaudeReading()
         guard !loading, showClaude || showCodex else { return }
         loading = true
         let enabled = limitsEnabled
@@ -315,46 +259,6 @@ final class UsageStore: ObservableObject {
             self.lastUpdated = Date()
             self.loading = false
             self.onChange?()
-        }
-    }
-
-    func requestClaudeUsage() async {
-        guard limitsEnabled, showClaude, !fetchingClaude, Date() >= claudeNextFetch else { return }
-        fetchingClaude = true
-        defer { fetchingClaude = false }
-        let version = claudeSettingsVersion
-        claudeNextFetch = Date().addingTimeInterval(900)
-        let result = await fetchClaude()
-        if result.httpCode == 429 {
-            claudeNextFetch = max(Date().addingTimeInterval(3600), result.retryAfter ?? .distantPast)
-        }
-        guard version == claudeSettingsVersion, limitsEnabled, showClaude else { return }
-        applyClaude(result)
-        expireClaudeWindows()
-        onChange?()
-    }
-
-    private func applyClaude(_ r: ProviderUsage) {
-        let f = DateFormatter(); f.dateFormat = "HH:mm"
-        if r.error == nil {
-            var latest = r
-            latest.note = "Fetched at \(f.string(from: Date()))"
-            claudeLastGood = latest
-            claudeLastGoodAt = Date()
-            claude = latest
-            return
-        }
-        let retry = "available \(claudeNextFetch.formatted(date: .abbreviated, time: .shortened))"
-        if var last = claudeLastGood?.currentClaudeReading(at: Date()), !last.windows.isEmpty,
-           r.httpCode != 401, r.httpCode != 403, let at = claudeLastGoodAt {
-            // Keep showing the last good numbers instead of an error
-            let why = r.httpCode == 429 ? "API rate limited" : (r.error ?? "fetch failed")
-            last.note = "Data from \(f.string(from: at)) · \(why), \(retry)"
-            claude = last
-        } else {
-            var e = r
-            if r.httpCode == 429 { e.error = "Usage API is rate limiting, \(retry)" }
-            claude = e
         }
     }
 }
@@ -500,21 +404,10 @@ struct ProviderCard: View {
                             .foregroundStyle(.primary)
                     }
                 }
-            } else if name != "Claude" {
+            } else if name == "Claude" {
+                Text("Waiting for a usage reading from Claude Code…").font(.system(size: 11))
+            } else {
                 HStack { ProgressView().controlSize(.small); Text("Loading…").font(.system(size: 11)).foregroundStyle(.primary) }
-            }
-            if name == "Claude", store.limitsEnabled {
-                TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    let cooling = timeline.date < store.claudeNextFetch
-                    Button {
-                        Task { await store.requestClaudeUsage() }
-                    } label: {
-                        Text(store.fetchingClaude ? "Fetching Claude usage…" : cooling
-                             ? "Next manual check · \(store.claudeNextFetch.formatted(date: .abbreviated, time: .shortened))"
-                             : "Check Claude usage")
-                    }
-                    .disabled(cooling || store.fetchingClaude)
-                }
             }
             Divider().opacity(0.6)
             StatusSection(status: status)
@@ -762,7 +655,7 @@ struct PopoverView: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.mini)
-                Text("Reads saved logins only for selected agents and sends them only to their official usage endpoints. Credentials are never stored or shared elsewhere.")
+                Text("Claude usage comes from Claude Code on this Mac. Codex usage uses your saved Codex login.")
                     .font(.system(size: 11))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -988,8 +881,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openPanel() {
-        store.expireClaudeWindows()
-        if store.lastUpdated.map({ Date().timeIntervalSince($0) > 10 }) ?? true { store.refresh() }
+        if store.lastUpdated.map({ Date().timeIntervalSince($0) > 10 }) ?? true {
+            store.refresh()
+        } else {
+            store.refreshClaudeReading()
+        }
         statusItem.button?.highlight(true)
         positionPanel()
         panel.alphaValue = 0
@@ -1009,6 +905,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in if self.clickMonitor == nil { self.panel.orderOut(nil) } }
         }
     }
+}
+
+if CommandLine.arguments.dropFirst().first == "--claude-statusline" {
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    if CommandLine.arguments.dropFirst(2).first == "--forward" {
+        FileHandle.standardOutput.write(input)
+    }
+    let defaults = UserDefaults(suiteName: "io.github.agent-usage-monitor")!
+    ClaudeSnapshot.capture(input, defaults: defaults, at: Date())
+    defaults.synchronize()
+    exit(0)
 }
 
 MainActor.assumeIsolated {
