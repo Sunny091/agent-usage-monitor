@@ -10,6 +10,10 @@ struct UsageWindow {
     let resetsAt: Date?
     var reportSource = "Claude Code"
     var reportedAt: Date?
+
+    func isLastKnown(at date: Date) -> Bool {
+        reportedAt.map { date.timeIntervalSince($0) >= ClaudeUsageLookup.interval } ?? false
+    }
 }
 
 struct ServiceStatus {
@@ -212,6 +216,7 @@ struct ClaudeUsageLookup: Codable {
         let label: String
         let percent: Double
         let reset: Date?
+        var reportedAt: Date?
     }
     let received: Date
     let readings: [Reading]
@@ -219,13 +224,28 @@ struct ClaudeUsageLookup: Codable {
     static let deadlineKey = "claudeNextFetch"
     static let interval: TimeInterval = 1800
 
+    func retainingMissing(from previous: Self?) -> Self {
+        guard let previous else { return self }
+        var combined = readings
+        for var old in previous.readings where !readings.contains(where: { $0.label == old.label }) {
+            old.reportedAt = old.reportedAt ?? previous.received
+            if old.reset.map({ $0 > received }) ?? true { combined.append(old) }
+        }
+        return Self(received: received, readings: combined)
+    }
+
     func supplement(_ local: ProviderUsage?, at date: Date) -> ProviderUsage {
         var usage = local ?? ProviderUsage(name: "Claude")
-        guard date < received.addingTimeInterval(Self.interval) else { return usage }
-        for r in readings where !usage.windows.contains(where: { $0.label == r.label }) {
-            guard r.reset.map({ $0 > date }) ?? true else { continue }
+        for r in readings {
+            let observed = r.reportedAt ?? received
+            let duration: TimeInterval = r.label == "5h" ? 5 * 3600 : 7 * 86400
+            guard (r.reset ?? observed.addingTimeInterval(duration)) > date else { continue }
+            if let index = usage.windows.firstIndex(where: { $0.label == r.label }) {
+                if (usage.windows[index].reportedAt ?? .distantPast) >= observed { continue }
+                usage.windows.remove(at: index)
+            }
             usage.windows.append(UsageWindow(label: r.label, percent: r.percent, resetsAt: r.reset,
-                                             reportSource: "Claude usage API", reportedAt: received))
+                                             reportSource: "Claude usage API", reportedAt: observed))
         }
         return usage
     }
@@ -354,7 +374,8 @@ final class UsageStore: ObservableObject {
         let cached = defaults.data(forKey: ClaudeUsageLookup.key).flatMap { try? JSONDecoder().decode(ClaudeUsageLookup.self, from: $0) }
         claude = cached?.supplement(local, at: now) ?? local
         onChange?()
-        guard (claude?.windows.count ?? 0) < ClaudeSnapshot.labels.count, lookupTask == nil else { return }
+        let freshWindows = claude?.windows.filter { !$0.isLastKnown(at: now) } ?? []
+        guard freshWindows.count < ClaudeSnapshot.labels.count, lookupTask == nil else { return }
         let next = defaults.object(forKey: ClaudeUsageLookup.deadlineKey) as? Date ?? .distantPast
         guard now >= next else {
             let reason = cached.map { now.timeIntervalSince($0.received) < ClaudeUsageLookup.interval } == true ? "No reading returned" : "Waiting"
@@ -369,8 +390,9 @@ final class UsageStore: ObservableObject {
                 try Task.checkCancellation()
                 let result = try await ClaudeUsageLookup.fetch()
                 guard !Task.isCancelled, limitsEnabled, showClaude else { return }
-                defaults.set(try JSONEncoder().encode(result), forKey: ClaudeUsageLookup.key)
-                claude = result.supplement(ClaudeSnapshot.load(defaults: defaults, at: Date()), at: Date())
+                let merged = result.retainingMissing(from: cached)
+                defaults.set(try JSONEncoder().encode(merged), forKey: ClaudeUsageLookup.key)
+                claude = merged.supplement(ClaudeSnapshot.load(defaults: defaults, at: Date()), at: Date())
                 lookupStatus = "No reading returned for this window"
             } catch let limit as RateLimitError {
                 let retry = max(Date().addingTimeInterval(3600), limit.retryAfter ?? .distantPast)
@@ -452,7 +474,7 @@ struct ProgressCapsule: View {
                 Capsule()
                     .fill(LinearGradient(colors: [levelColor(pct).opacity(0.75), levelColor(pct)],
                                          startPoint: .leading, endPoint: .trailing))
-                    .frame(width: max(6, geo.size.width * min(pct, 100) / 100))
+                    .frame(width: geo.size.width * min(max(pct, 0), 100) / 100)
             }
         }
         .frame(height: 8)
@@ -477,7 +499,7 @@ struct WindowRow: View {
                     .foregroundStyle(.primary)
             }
             if let reported = w.reportedAt {
-                Text("Reported by \(w.reportSource) · \(reported.formatted(date: .abbreviated, time: .shortened))")
+                Text("\(w.isLastKnown(at: Date()) ? "Last known" : "Reported") · \(w.reportSource) · \(reported.formatted(date: .abbreviated, time: .shortened))")
                     .font(.system(size: 11))
             }
             ProgressCapsule(pct: w.percent)
@@ -861,7 +883,7 @@ func menuBarImage(claude: ProviderUsage?, codex: ProviderUsage?, claudeStatus: S
     let alerts: [String: String] = ["Claude": claudeStatus?.indicator ?? "unknown", "Codex": codexStatus?.indicator ?? "unknown"]
     let nameFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
     let pctFont = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .semibold)
-    let barW: CGFloat = 22, barH: CGFloat = 3.5, pctW: CGFloat = 24, gap: CGFloat = 4, groupGap: CGFloat = 10
+    let barW: CGFloat = 22, barH: CGFloat = 3.5, pctW: CGFloat = 30, gap: CGFloat = 4, groupGap: CGFloat = 10
     let height: CGFloat = 22
 
     func nameWidth(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: [.font: nameFont]).width }
@@ -911,11 +933,11 @@ func menuBarImage(claude: ProviderUsage?, codex: ProviderUsage?, claudeStatus: S
                 NSBezierPath(roundedRect: track, xRadius: barH / 2, yRadius: barH / 2).fill()
                 var label = "–"
                 if let w {
-                    let fillW = max(barH, barW * CGFloat(min(w.percent, 100)) / 100)
+                    let fillW = barW * CGFloat(min(max(w.percent, 0), 100)) / 100
                     levelNSColor(w.percent).setFill()
                     NSBezierPath(roundedRect: NSRect(x: x, y: cy - barH / 2, width: fillW, height: barH),
                                  xRadius: barH / 2, yRadius: barH / 2).fill()
-                    label = "\(Int(w.percent.rounded()))%"
+                    label = "\(Int(w.percent.rounded()))%\(w.isLastKnown(at: Date()) ? "*" : "")"
                 } else if u?.error != nil && (u?.windows.isEmpty ?? true) {
                     label = "!"
                 }
@@ -1011,7 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.title = ""
         let names = store.visibleAgentNames.joined(separator: " & ")
         statusItem.button?.toolTip = names.isEmpty ? "Agent usage monitor — choose agents in settings" :
-            (store.limitsEnabled ? "\(names) usage — top bar = 5-hour, bottom bar = weekly" : "\(names) service status")
+            (store.limitsEnabled ? "\(names) usage — top = 5-hour, bottom = weekly, * = last known" : "\(names) service status")
     }
 
     /// Place the panel so its top edge touches the bottom of the menu bar, left-aligned to the status item.
