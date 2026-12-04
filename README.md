@@ -7,7 +7,7 @@ Claude ▬▬░░ 2%    Codex ▬░░░ 7%
        ▬▬▬░ 18%
 ```
 
-- **Menu bar:** each service gets mini bars. The top bar is the 5-hour session limit and the bottom bar is the weekly limit. Green means fine, orange is 70% or more, red is 90% or more. A small dot appears next to a name when that service is having an incident.
+- **Menu bar:** each service gets mini bars. Claude shows weekly usage for all models on top and Fable below. Codex shows its 5-hour session on top and weekly usage below. Green means fine, orange is 70% or more, red is 90% or more. A small dot appears next to a name when that service is having an incident.
 - **Click** to open a panel with progress bars, percent used and left, reset countdowns, plan badges, and live status from status.claude.com and status.openai.com.
 - **Choose your agents:** open the panel’s gear menu to show Claude, Codex, or both. Your selection is saved on this Mac.
 - **Starts automatically** at login.
@@ -57,7 +57,7 @@ You can switch modes at any time with the **Show usage limits** toggle at the bo
 
 ## How it works
 
-- **Claude usage** updates automatically from the 5-hour and weekly readings supplied by local interactive Claude Code sessions. The app reads the latest snapshot every minute and when the panel opens. Both windows keep their own latest reading and reporting time. A window shows “Awaiting Claude Code” until a reading arrives or after its last reading expires. An asterisk in the menu bar marks a last-known reading at least 30 minutes old. A partial response or failed refresh preserves each reading until its window resets. If either window is missing or at least 30 minutes old, the monitor automatically checks the account usage endpoint at most once every 30 minutes. Each window uses the most recently reported value. After HTTP 429 the monitor waits at least one hour and honors longer Retry-After values. The cooldown survives restarts. See the [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline).
+- **Claude usage** shows the two weekly limits from Claude Code’s /usage view. Local status-line readings supply all-model usage. The account usage response supplies Fable’s model-specific percentage. The app reads the latest snapshot every minute and when the panel opens. Both windows keep their own latest reading and reporting time. A window shows “Awaiting Claude Code” until a reading arrives or after its last reading expires. An asterisk in the menu bar marks a last-known reading at least 30 minutes old. A partial response or failed refresh preserves each reading until its window resets. If either window is missing or at least 30 minutes old, the monitor automatically checks the account usage endpoint at most once every 30 minutes. Each window uses the most recently reported value. After HTTP 429 the monitor waits at least one hour and honors longer Retry-After values. The cooldown survives restarts. See the [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline).
 - **Codex usage and service status** refresh every minute, on wake and when the panel opens.
 - **Launch at login:** a user LaunchAgent at `~/Library/LaunchAgents/io.github.agent-usage-monitor.plist`.
 - **The app** is installed to `~/Applications/AgentUsageMonitor.app`, ad-hoc signed, and runs without a Dock icon.

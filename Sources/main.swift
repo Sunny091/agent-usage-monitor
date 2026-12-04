@@ -58,8 +58,10 @@ struct ProviderUsage {
 }
 
 extension ProviderUsage {
+    static let claudeWeeklyLabels = ["7d", "7d Fable"]
+
     var claudeMenuRows: [UsageWindow?] {
-        ["5h", "7d"].map { label in windows.first { $0.label == label } }
+        Self.claudeWeeklyLabels.map { label in windows.first { $0.label == label } }
     }
 }
 
@@ -262,15 +264,31 @@ struct ClaudeUsageLookup: Codable {
         req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         req.timeoutInterval = 20
         let json = try await fetchJSON(req)
+        return parse(json, received: Date())
+    }
+
+    static func parse(_ json: [String: Any], received: Date) -> Self {
         var readings: [Reading] = []
-        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
-            guard let w = json[key] as? [String: Any], let pct = w["utilization"] as? NSNumber,
-                  CFGetTypeID(pct) != CFBooleanGetTypeID(), (0...100).contains(pct.doubleValue) else { continue }
-            let reset = parseISO(w["resets_at"] as? String)
-            if let value = w["resets_at"], !(value is NSNull), reset == nil { continue }
+        func append(_ label: String, from window: [String: Any], percentageKey: String) {
+            guard let pct = window[percentageKey] as? NSNumber,
+                  CFGetTypeID(pct) != CFBooleanGetTypeID(), (0...100).contains(pct.doubleValue) else { return }
+            let reset = parseISO(window["resets_at"] as? String)
+            if let value = window["resets_at"], !(value is NSNull), reset == nil { return }
             readings.append(Reading(label: label, percent: pct.doubleValue, reset: reset))
         }
-        return Self(received: Date(), readings: readings)
+        if let weekly = json["seven_day"] as? [String: Any] {
+            append("7d", from: weekly, percentageKey: "utilization")
+        }
+        for limit in json["limits"] as? [[String: Any]] ?? [] {
+            guard limit["kind"] as? String == "weekly_scoped",
+                  let scope = limit["scope"] as? [String: Any],
+                  let model = scope["model"] as? [String: Any],
+                  let name = model["display_name"] as? String,
+                  name.caseInsensitiveCompare("Fable") == .orderedSame else { continue }
+            append("7d Fable", from: limit, percentageKey: "percent")
+            break
+        }
+        return Self(received: received, readings: readings)
     }
 }
 
@@ -374,8 +392,8 @@ final class UsageStore: ObservableObject {
         let cached = defaults.data(forKey: ClaudeUsageLookup.key).flatMap { try? JSONDecoder().decode(ClaudeUsageLookup.self, from: $0) }
         claude = cached?.supplement(local, at: now) ?? local
         onChange?()
-        let freshWindows = claude?.windows.filter { !$0.isLastKnown(at: now) } ?? []
-        guard freshWindows.count < ClaudeSnapshot.labels.count, lookupTask == nil else { return }
+        let needsLookup = claude?.claudeMenuRows.contains { $0?.isLastKnown(at: now) != false } ?? true
+        guard needsLookup, lookupTask == nil else { return }
         let next = defaults.object(forKey: ClaudeUsageLookup.deadlineKey) as? Date ?? .distantPast
         guard now >= next else {
             let reason = cached.map { now.timeIntervalSince($0.received) < ClaudeUsageLookup.interval } == true ? "No reading returned" : "Waiting"
@@ -450,6 +468,7 @@ func longName(_ label: String) -> String {
     switch label {
     case "5h": return "5-hour session"
     case "7d": return "Weekly · all models"
+    case "7d Fable": return "Weekly · Fable"
     case "7d Opus": return "Weekly · Opus"
     case "7d Sonnet": return "Weekly · Sonnet"
     default:
@@ -559,7 +578,7 @@ struct ProviderCard: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.primary)
             } else if name == "Claude" {
-                ForEach(ClaudeSnapshot.labels, id: \.self) { label in
+                ForEach(ProviderUsage.claudeWeeklyLabels, id: \.self) { label in
                     if let window = usage?.windows.first(where: { $0.label == label }) {
                         WindowRow(w: window)
                     } else {
@@ -1032,8 +1051,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = menuBarImage(claude: store.claude, codex: store.codex, claudeStatus: store.claudeStatus, codexStatus: store.codexStatus, limits: store.limitsEnabled, showClaude: store.showClaude, showCodex: store.showCodex)
         statusItem.button?.title = ""
         let names = store.visibleAgentNames.joined(separator: " & ")
+        let rows = [(store.showClaude ? "Claude: weekly all models / Fable" : nil),
+                    (store.showCodex ? "Codex: 5-hour / weekly" : nil)].compactMap { $0 }.joined(separator: " · ")
         statusItem.button?.toolTip = names.isEmpty ? "Agent usage monitor — choose agents in settings" :
-            (store.limitsEnabled ? "\(names) usage — top = 5-hour, bottom = weekly, * = last known" : "\(names) service status")
+            (store.limitsEnabled ? "\(rows) · top / bottom · * = last known" : "\(names) service status")
     }
 
     /// Place the panel so its top edge touches the bottom of the menu bar, left-aligned to the status item.
